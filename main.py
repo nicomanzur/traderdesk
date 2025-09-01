@@ -7,6 +7,7 @@ sys.path.append(str(BASE_DIR))
 
 from app.core.db import init_db
 from app.gui.main_window import run_app
+from app.gui.semaforos_window import run_app
 
 def main():
     # Crear carpetas necesarias
