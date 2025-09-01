@@ -18,12 +18,12 @@ REFRESH_MS = 5000  # 5s
 
 # sinónimos por índice: probamos en este orden
 FAMILIES = {
-    "NQ": {"F.US.ENQ", "F.US.MNQ"},   # E-mini / Micro Nasdaq-100
-    "ES": {"F.US.EP",  "F.US.MES"},   # E-mini / Micro S&P 500
+    "NQ": {"CON.F.US.MNQ.U25"},   # E-mini / Micro Nasdaq-100
+    "ES": {"CON.F.US.EP.U25"},   # E-mini / Micro S&P 500
 }
 SYNONYMS = {
-    "NQ": ["NQ", "ENQ", "MNQ"],   # mini/e-mini/micro según catálogo
-    "ES": ["ES", "EP", "MES"],    # e-mini puede verse como EP en contratos
+    "NQ": ["CON.F.US.MNQ.U25"],   # mini/e-mini/micro según catálogo
+    "ES": ["CON.F.US.EP.U25"],    # e-mini puede verse como EP en contratos
 }
 
 
@@ -99,36 +99,44 @@ class MarketWorker(QtCore.QObject):
         self.timer.timeout.connect(self._tick)
         self.px = None
         self.contract_ids: Dict[str, str] = {}
-        self.live_flag = os.getenv("LIVE_SUBSCRIPTION", "true").lower() == "true"
+        self.live_flag = os.getenv("BARS_USE_LIVE", "false").lower() == "true"
         # Para acercarnos al “precio actual”, traemos la barra parcial
         self.include_partial = True
         
     def _resolve_contract_id(self, sym: str) -> str:
-        # 1) intentar con helper de runner
-        try:
-            cid, _tick, _c = choose_active_contract(self.px, sym, self.live_flag)
-            if cid:
-                return cid
-        except Exception:
-            pass
-        
-        families = FAMILIES.get(sym, set())
-
-        # 2) probar sinónimos
-        for term in SYNONYMS.get(sym, [sym]):
+        # Orden de prueba: primero el flag preferido, luego el inverso
+        for live_try in (self.live_flag, not self.live_flag):
+            # 1) intentar con helper del runner
             try:
-                data = self.px.search_contracts(term, live=self.live_flag)
-                contracts = data if isinstance(data, list) else data.get("contracts", [])
-                if not contracts:
-                    continue
-                active = [c for c in contracts if c.get("activeContract")] or contracts
-                cid = active[0].get("id")
+                cid, _tick, _c = choose_active_contract(self.px, sym, live_try)
                 if cid:
                     return cid
             except Exception:
-                continue
+                pass
 
-        raise RuntimeError(f"Sin contratos para {sym} (probé {SYNONYMS.get(sym, [sym])})")
+            # 2) probar sinónimos (NQ→NQ/ENQ/MNQ, ES→ES/EP/MES)
+            for term in SYNONYMS.get(sym, [sym]):
+                try:
+                    data = self.px.search_contracts(term, live=live_try)
+                    contracts = data if isinstance(data, list) else data.get("contracts", [])
+                    if not contracts:
+                        continue
+                    active = [c for c in contracts if c.get("activeContract")] or contracts
+                    cid = active[0].get("id")
+                    if cid:
+                        return cid
+                except Exception:
+                    continue
+
+        # IMPORTANTE: este raise debe quedar DENTRO del método (8 espacios de sangría)
+        msg = (
+            f"Sin contratos para {sym} "
+            f"(probé live={self.live_flag} y {not self.live_flag}; "
+            f"términos {SYNONYMS.get(sym, [sym])})"
+        )
+        raise RuntimeError(msg)
+
+
 
 
 
