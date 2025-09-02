@@ -41,7 +41,7 @@ class ProjectXClient:
       - Auth:      /api/Auth/loginKey, /api/Auth/validate
       - Account:   /api/Account/search
       - Contract:  /api/Contract/search, /api/Contract/searchById, /api/Contract/available
-      - History:   /api/History/retrieveBars  (requiere wrapper {"request": {...}})
+      - History:   /api/History/retrieveBars  (campos en el NIVEL RAÍZ)
       - Order:     /api/Order/place, /api/Order/searchOpen, /api/Order/search, /api/Order/cancel
       - Trade:     /api/Trade/search
       - Position:  /api/Position/searchOpen
@@ -220,45 +220,13 @@ class ProjectXClient:
         end_iso: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
-        /api/History/retrieveBars requiere body con wrapper {"request": {...}} y 'limit' obligatorio.
-        Enviamos SIEMPRE:
-          - contractId, live, unit, unitNumber, startTime, endTime, limit
-          - includePartialBar (y includePartial por compatibilidad)
-          - liveSubscription (igual a 'live')
-        Fallbacks:
-          - reducir limit a 400 si era mayor
-          - alternar live True/False
-          - forzar rango (BARS_LOOKBACK_DAYS; default 30) manteniendo limit
+        POST /api/History/retrieveBars — Campos al NIVEL RAÍZ (sin wrapper "request"):
+          contractId, live, unit, unitNumber, startTime, endTime, limit, includePartialBar
+        Enviamos SIEMPRE start/end y limit. Fallbacks: bajar limit, alternar live, ampliar rango.
         """
         path = "/api/History/retrieveBars"
-        url = f"{self.base_api}{path}"
 
-        def _post_bars(req_payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-            body = {"request": req_payload}
-            if self._debug:
-                print("POST", url)
-                try:
-                    print("payload:", json.dumps(body, ensure_ascii=False))
-                except Exception:
-                    print("payload: <unserializable>")
-
-            r = self.session.post(url, headers=self._headers(), json=body, timeout=30)
-            if not r.ok:
-                if self._debug:
-                    try:
-                        print("resp:", r.status_code, r.json())
-                    except Exception:
-                        print("resp:", r.status_code, r.text[:600])
-                r.raise_for_status()
-            data = r.json()
-            self._ensure_success(data, ctx=path)
-            return data.get("bars") or []
-
-        # ---------- construir request con todos los requeridos ----------
-        now = datetime.now(timezone.utc)
-        eff_limit = int(limit) if (limit and limit > 0) else 400
-
-        # Normalizar start/end (usar lookback si no nos dieron start)
+        # normalizador a UTC con 'Z'
         def _norm_iso_z(s: Optional[str], default_dt: datetime) -> str:
             if not s:
                 dt = default_dt
@@ -273,13 +241,16 @@ class ProjectXClient:
                 dt = dt.astimezone(timezone.utc)
             return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
+        now = datetime.now(timezone.utc)
+        # si no nos dieron ventana, por defecto unos días atrás (BARS_LOOKBACK_DAYS o 2)
         if lookback_days is None and not start_iso:
             lookback_days = int(os.getenv("BARS_LOOKBACK_DAYS", "2"))
-
         start_time_z = _norm_iso_z(start_iso, now - timedelta(days=int(lookback_days or 2)))
         end_time_z   = _norm_iso_z(end_iso, now)
 
-        req: Dict[str, Any] = {
+        eff_limit = int(limit) if (limit and limit > 0) else 400
+
+        payload: Dict[str, Any] = {
             "contractId": contract_id,
             "live": bool(live),
             "unit": int(unit),
@@ -288,40 +259,38 @@ class ProjectXClient:
             "endTime": end_time_z,
             "limit": eff_limit,
             "includePartialBar": bool(include_partial),
-            "includePartial": bool(include_partial),  # compat
-            "liveSubscription": bool(live),
         }
 
-        # ---------- intento principal ----------
+        # intento principal
         try:
-            return _post_bars(req)
+            data = self._post(path, payload, timeout=30)
+            return data.get("bars") or []
         except Exception:
             pass
 
-        # 1) bajar limit a 400 si era mayor
-        if req.get("limit", 400) > 400:
-            req["limit"] = 400
+        # fallback 1: bajar limit a 400
+        if payload.get("limit", 400) > 400:
+            payload["limit"] = 400
             try:
-                return _post_bars(req)
+                data = self._post(path, payload, timeout=30)
+                return data.get("bars") or []
             except Exception:
                 pass
 
-        # 2) alternar live
-        req["live"] = not bool(live)
-        req["liveSubscription"] = not bool(live)
+        # fallback 2: alternar live
+        payload["live"] = not bool(live)
         try:
-            return _post_bars(req)
+            data = self._post(path, payload, timeout=30)
+            return data.get("bars") or []
         except Exception:
             pass
 
-        # 3) por las dudas, refrescar rango y reintentar
-        req["limit"] = 400
-        req["startTime"] = _to_utc_z(now - timedelta(days=int(os.getenv("BARS_LOOKBACK_DAYS", "30"))))
-        req["endTime"]   = _to_utc_z(now)
-        try:
-            return _post_bars(req)
-        except Exception as e2:
-            raise RuntimeError(f"retrieveBars failed after fallbacks: {e2}")
+        # fallback 3: ampliar rango a 30 días (limit=400)
+        payload["limit"] = 400
+        payload["startTime"] = _to_utc_z(now - timedelta(days=int(os.getenv("BARS_LOOKBACK_DAYS", "30"))))
+        payload["endTime"]   = _to_utc_z(now)
+        data = self._post(path, payload, timeout=30)  # si falla, _post ya levanta error detallado
+        return data.get("bars") or []
 
     # ------------------------ Orders ------------------------
 
