@@ -1,69 +1,87 @@
 # app/gui/semaforos_window.py
 from __future__ import annotations
 
-import sys
+import sys, os, csv, pathlib
 from typing import Dict, Tuple
 
 from PySide6 import QtCore, QtWidgets
 from app.services.market_monitor import MarketMonitor
 
+# --- Log de arranque (una sola vez) ---
+LOG_DIR = pathlib.Path(os.getenv("EMA_LOG_DIR", "logs"))
+LOG_FILE = LOG_DIR / "ema_startup.csv"
 
-# Colores del semáforo
 COLOR_MAP = {
-    "green":  "#22c55e",  # verde
-    "yellow": "#eab308",  # amarillo
-    "red":    "#ef4444",  # rojo
-    "gray":   "#9ca3af",  # gris (sin datos / error)
+    "green":  "#22c55e",
+    "yellow": "#eab308",
+    "red":    "#ef4444",
+    "gray":   "#9ca3af",
 }
+
+def fmt_num(val: float, decs: int) -> str:
+    """Formatea con coma decimal y decimales indicados."""
+    s = f"{val:.{decs}f}"
+    return s.replace(".", ",")
+
+def fmt_int(val: float) -> str:
+    """Formatea como entero (con coma si hiciera falta en locales mixtos)."""
+    try:
+        i = int(round(val))
+    except Exception:
+        i = int(val)
+    return str(i).replace(".", ",")
 
 
 class MarketWorker(QtCore.QObject):
     """
     Worker que corre en un QThread.
-    Cada 5s consulta NQ y ES, emite colores/labels y loguea close/ema50/ema200.
+    - Descarga snapshots desde la API cada 1s.
+    - Emite colores, contractId y los 3 casilleros (EMA50, EMA200, Precio).
     """
-    updated = QtCore.Signal(dict)   # Dict[str, Tuple[str, str]] -> {"NQ": (color, info), "ES": ...}
+    # {"MNQ": (color, info, ema50_str, ema200_str, price_str), "ES": (...)}
+    updated = QtCore.Signal(dict)
     error   = QtCore.Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        # Podés cambiar "MNQ" por "NQ" si tu monitor lo espera así.
         self.monitors = {
-            "NQ": MarketMonitor("MNQ"),
-            "ES": MarketMonitor("ES"),
+            "MNQ": MarketMonitor("MNQ"),
+            "ES":  MarketMonitor("ES"),
         }
-        self.timer = QtCore.QTimer(self)     # timer en el hilo del worker
-        self.timer.setInterval(5000)         # 5000 ms = 5s
+        # Timer de actualización: 1 segundo
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(1000)  # 1s
         self.timer.timeout.connect(self._tick)
 
     @QtCore.Slot()
     def start(self) -> None:
-        """Arranca el ciclo. Hace un tick inmediato y luego cada 5s."""
         self._tick()
         self.timer.start()
 
     @QtCore.Slot()
     def _tick(self) -> None:
-        out: Dict[str, Tuple[str, str]] = {}
+        out: Dict[str, Tuple[str, str, str, str, str]] = {}
         try:
             for name, mon in self.monitors.items():
                 snap, msg = mon.get_snapshot()
                 if not snap:
-                    # casillero gris y mensaje de estado debajo
                     print(f"[{name}] WARN: {msg}")
-                    out[name] = ("gray", msg)
+                    out[name] = ("gray", msg, "", "", "")
                     continue
 
-                # Log de debug a consola (close, ema50, ema200, color, señal)
+                # Log a consola cada 1s
                 print(
                     f"[{name}] {snap.as_of} "
                     f"close={snap.close:.2f} ema50={snap.ema50:.2f} ema200={snap.ema200:.2f} "
                     f"color={snap.color} signal={snap.signal}"
                 )
 
-                # Texto debajo del casillero (contractId o mensaje)
-                info_text = snap.contract_id or snap.message or ""
-                out[name] = (snap.color, info_text)
+                info_text   = snap.contract_id or snap.message or ""
+                ema50_text  = f"EMA 50: {fmt_num(snap.ema50, 2)}"
+                ema200_text = f"EMA 200: {fmt_num(snap.ema200, 2)}"
+                price_text  = f"Precio: {fmt_int(snap.close)}"
+
+                out[name] = (snap.color, info_text, ema50_text, ema200_text, price_text)
 
             self.updated.emit(out)
 
@@ -76,7 +94,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("TraderDesk — Semáforos")
-        self.resize(640, 300)
+        self.resize(760, 360)
 
         # ---------- UI ----------
         central = QtWidgets.QWidget(self)
@@ -85,55 +103,84 @@ class MainWindow(QtWidgets.QMainWindow):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(12)
 
-        # Espaciador para empujar el panel a la derecha (parte superior derecha)
         left_spacer = QtWidgets.QWidget()
         left_spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
         root.addWidget(left_spacer)
 
-        # Panel derecho con títulos NQ/ES y casilleros
         right_panel = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(right_panel)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(6)
 
-        # Encabezado con dos columnas: NQ | ES
+        # Encabezado: MNQ | ES
         header = QtWidgets.QHBoxLayout()
-        lbl_nq_header = QtWidgets.QLabel("NQ")
-        lbl_es_header = QtWidgets.QLabel("ES")
-        font = lbl_nq_header.font()
+        lbl_mnq_header = QtWidgets.QLabel("MNQ")
+        lbl_es_header  = QtWidgets.QLabel("ES")
+        font = lbl_mnq_header.font()
         font.setPointSize(12)
         font.setBold(True)
-        lbl_nq_header.setFont(font)
-        lbl_es_header.setFont(font)
-        lbl_nq_header.setAlignment(QtCore.Qt.AlignCenter)
-        lbl_es_header.setAlignment(QtCore.Qt.AlignCenter)
-        header.addWidget(lbl_nq_header, 1)
+        for lbl in (lbl_mnq_header, lbl_es_header):
+            lbl.setFont(font)
+            lbl.setAlignment(QtCore.Qt.AlignCenter)
+        header.addWidget(lbl_mnq_header, 1)
         header.addWidget(lbl_es_header, 1)
         v.addLayout(header)
 
-        # Fila con los casilleros (cuadrados)
+        # Fila de casilleros (cuadrados)
         boxes = QtWidgets.QHBoxLayout()
-        self.box_nq = QtWidgets.QFrame()
-        self.box_es = QtWidgets.QFrame()
-        for box in (self.box_nq, self.box_es):
-            box.setFixedSize(64, 64)
-            box.setStyleSheet("background-color: #9ca3af; border-radius: 8px;")  # gris inicial
-        boxes.addWidget(self.box_nq, 1, QtCore.Qt.AlignCenter)
+        self.box_mnq = QtWidgets.QFrame()
+        self.box_es  = QtWidgets.QFrame()
+        for box in (self.box_mnq, self.box_es):
+            box.setFixedSize(72, 72)
+            box.setStyleSheet("background-color: #9ca3af; border-radius: 10px;")
+        boxes.addWidget(self.box_mnq, 1, QtCore.Qt.AlignCenter)
         boxes.addWidget(self.box_es, 1, QtCore.Qt.AlignCenter)
         v.addLayout(boxes)
 
-        # Fila con labels debajo (contractId o mensaje)
+        # Fila de contractId / mensaje
         info_row = QtWidgets.QHBoxLayout()
-        self.lbl_nq = QtWidgets.QLabel("—")
-        self.lbl_es = QtWidgets.QLabel("—")
-        for lbl in (self.lbl_nq, self.lbl_es):
+        self.lbl_mnq_info = QtWidgets.QLabel("—")
+        self.lbl_es_info  = QtWidgets.QLabel("—")
+        for lbl in (self.lbl_mnq_info, self.lbl_es_info):
             lbl.setAlignment(QtCore.Qt.AlignCenter)
-            f = lbl.font()
-            f.setPointSize(9)
-            lbl.setFont(f)
-        info_row.addWidget(self.lbl_nq, 1)
-        info_row.addWidget(self.lbl_es, 1)
+            f = lbl.font(); f.setPointSize(9); lbl.setFont(f)
+        info_row.addWidget(self.lbl_mnq_info, 1)
+        info_row.addWidget(self.lbl_es_info, 1)
         v.addLayout(info_row)
+
+        # Filas: EMA50, EMA200, Precio
+        # EMA50 (amarillo)
+        row_ema50 = QtWidgets.QHBoxLayout()
+        self.lbl_mnq_e50 = QtWidgets.QLabel("EMA 50: —")
+        self.lbl_es_e50  = QtWidgets.QLabel("EMA 50: —")
+        for lbl in (self.lbl_mnq_e50, self.lbl_es_e50):
+            lbl.setAlignment(QtCore.Qt.AlignCenter)
+            lbl.setStyleSheet("color: #eab308; font-weight: 600;")
+        row_ema50.addWidget(self.lbl_mnq_e50, 1)
+        row_ema50.addWidget(self.lbl_es_e50, 1)
+        v.addLayout(row_ema50)
+
+        # EMA200 (rojo)
+        row_ema200 = QtWidgets.QHBoxLayout()
+        self.lbl_mnq_e200 = QtWidgets.QLabel("EMA 200: —")
+        self.lbl_es_e200  = QtWidgets.QLabel("EMA 200: —")
+        for lbl in (self.lbl_mnq_e200, self.lbl_es_e200):
+            lbl.setAlignment(QtCore.Qt.AlignCenter)
+            lbl.setStyleSheet("color: #ef4444; font-weight: 600;")
+        row_ema200.addWidget(self.lbl_mnq_e200, 1)
+        row_ema200.addWidget(self.lbl_es_e200, 1)
+        v.addLayout(row_ema200)
+
+        # Precio (blanco)
+        row_price = QtWidgets.QHBoxLayout()
+        self.lbl_mnq_px = QtWidgets.QLabel("Precio: —")
+        self.lbl_es_px  = QtWidgets.QLabel("Precio: —")
+        for lbl in (self.lbl_mnq_px, self.lbl_es_px):
+            lbl.setAlignment(QtCore.Qt.AlignCenter)
+            lbl.setStyleSheet("color: #ffffff; font-weight: 600;")
+        row_price.addWidget(self.lbl_mnq_px, 1)
+        row_price.addWidget(self.lbl_es_px, 1)
+        v.addLayout(row_price)
 
         root.addWidget(right_panel, 0, QtCore.Qt.AlignTop | QtCore.Qt.AlignRight)
 
@@ -141,34 +188,76 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker = MarketWorker()
         self.thread = QtCore.QThread(self)
         self.worker.moveToThread(self.thread)
-
-        # señales
         self.worker.updated.connect(self.on_updated)
         self.worker.error.connect(self.on_error)
         self.thread.started.connect(self.worker.start)
 
+        # Log de arranque (una sola vez)
+        self._log_startup_snapshots()
+
         self.thread.start()
 
+    # ---------- Log de arranque ----------
+    def _log_startup_snapshots(self) -> None:
+        """
+        Calcula el snapshot actual de MNQ y ES y lo guarda una sola vez
+        en logs/ema_startup.csv al abrir la app.
+        """
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            new_file = not LOG_FILE.exists()
+
+            rows = []
+            for name in ("MNQ", "ES"):
+                mon = self.worker.monitors[name]
+                snap, msg = mon.get_snapshot()
+                if not snap:
+                    print(f"[{name}] STARTUP LOG WARN: {msg}")
+                    continue
+                rows.append([
+                    snap.as_of, name, snap.contract_id,
+                    f"{fmt_num(snap.close, 2)}", f"{fmt_num(snap.ema50, 2)}", f"{fmt_num(snap.ema200, 2)}", str(snap.bars)
+                ])
+
+            if rows:
+                with LOG_FILE.open("a", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    if new_file:
+                        w.writerow(["timestamp_utc","symbol","contract_id","close","ema50","ema200","bars"])
+                    for r in rows:
+                        w.writerow(r)
+
+                print(f"[STARTUP LOG] Escribí {len(rows)} fila(s) en {LOG_FILE}")
+            else:
+                print("[STARTUP LOG] No se escribieron filas (sin snapshot válido).")
+
+        except Exception as e:
+            print("[STARTUP LOG][ERR]", e)
+
+    # ---------- Slots de GUI ----------
     @QtCore.Slot(dict)
-    def on_updated(self, data: Dict[str, Tuple[str, str]]):
-        """
-        data: {"NQ": (color, info), "ES": (color, info)}
-        """
-        # NQ
-        if "NQ" in data:
-            color, info = data["NQ"]
-            self.box_nq.setStyleSheet(
-                f"background-color: {COLOR_MAP.get(color, '#9ca3af')}; border-radius: 8px;"
+    def on_updated(self, data: Dict[str, Tuple[str, str, str, str, str]]):
+        # MNQ
+        if "MNQ" in data:
+            color, info, e50, e200, px = data["MNQ"]
+            self.box_mnq.setStyleSheet(
+                f"background-color: {COLOR_MAP.get(color, '#9ca3af')}; border-radius: 10px;"
             )
-            self.lbl_nq.setText(info)
+            self.lbl_mnq_info.setText(info)
+            self.lbl_mnq_e50.setText(e50)
+            self.lbl_mnq_e200.setText(e200)
+            self.lbl_mnq_px.setText(px)
 
         # ES
         if "ES" in data:
-            color, info = data["ES"]
+            color, info, e50, e200, px = data["ES"]
             self.box_es.setStyleSheet(
-                f"background-color: {COLOR_MAP.get(color, '#9ca3af')}; border-radius: 8px;"
+                f"background-color: {COLOR_MAP.get(color, '#9ca3af')}; border-radius: 10px;"
             )
-            self.lbl_es.setText(info)
+            self.lbl_es_info.setText(info)
+            self.lbl_es_e50.setText(e50)
+            self.lbl_es_e200.setText(e200)
+            self.lbl_es_px.setText(px)
 
     @QtCore.Slot(str)
     def on_error(self, msg: str):

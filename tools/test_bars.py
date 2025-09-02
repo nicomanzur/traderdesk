@@ -25,7 +25,7 @@ def main():
 
     # Si no pasaste contract-id, intentá con variables del .env
     cid = args.contract_id or \
-          os.getenv("CONTRACT_ID_NQ") or \
+          os.getenv("CONTRACT_ID_MNQ") or \
           os.getenv("CONTRACT_ID_ES") or \
           "CON.F.US.MNQ.U25"
 
