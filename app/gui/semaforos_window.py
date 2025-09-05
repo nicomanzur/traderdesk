@@ -7,7 +7,7 @@ from typing import Dict, Tuple
 from PySide6 import QtCore, QtWidgets
 from app.services.market_monitor import MarketMonitor
 
-# --- Log de arranque (una sola vez) ---
+# --- Carpeta y archivo de log de arranque ---
 LOG_DIR = pathlib.Path(os.getenv("EMA_LOG_DIR", "logs"))
 LOG_FILE = LOG_DIR / "ema_startup.csv"
 
@@ -19,23 +19,19 @@ COLOR_MAP = {
 }
 
 def fmt_num(val: float, decs: int) -> str:
-    """Formatea con coma decimal y decimales indicados."""
+    """Formatea con coma decimal y decimales indicados (p.ej. 23434,75)."""
     s = f"{val:.{decs}f}"
     return s.replace(".", ",")
 
-def fmt_int(val: float) -> str:
-    """Formatea como entero (con coma si hiciera falta en locales mixtos)."""
-    try:
-        i = int(round(val))
-    except Exception:
-        i = int(val)
-    return str(i).replace(".", ",")
+def fmt_price(val: float) -> str:
+    """Precio con 2 decimales y coma."""
+    return fmt_num(val, 2)
 
 
 class MarketWorker(QtCore.QObject):
     """
     Worker que corre en un QThread.
-    - Descarga snapshots desde la API cada 1s.
+    - Descarga snapshot desde la API cada 1s por símbolo (MNQ y ES).
     - Emite colores, contractId y los 3 casilleros (EMA50, EMA200, Precio).
     """
     # {"MNQ": (color, info, ema50_str, ema200_str, price_str), "ES": (...)}
@@ -69,19 +65,46 @@ class MarketWorker(QtCore.QObject):
                     out[name] = ("gray", msg, "", "", "")
                     continue
 
-                # Log a consola cada 1s
+                # === Precio en vivo (1m parcial) ===
+                live_px = None
+                try:
+                    bars1m = mon.px.retrieve_bars(
+                        contract_id=mon.contract_id,
+                        live=False,                # o True si tenés Live market data habilitado
+                        unit=2,                    # Minute
+                        unit_number=1,             # 1m
+                        include_partial=True,      # parcial (casi tick-by-tick)
+                        limit=1,
+                        lookback_days=1,
+                    )
+                    if bars1m:
+                        live_px = float(bars1m[-1]["c"])
+                except Exception as e:
+                    # si falla, seguimos con el close de la última vela cerrada
+                    live_px = None
+
+                display_px = live_px if live_px is not None else snap.close
+
+                # Log a consola: mostramos close (última cerrada) y live (si hay)
+                if live_px is not None:
+                    print(
+                    f"[{name}] as_of={snap.as_of} close(15m)={snap.close:.2f} "
+                    f"live(1m)={live_px:.2f} ema50={snap.ema50:.2f} ema200={snap.ema200:.2f} "
+                    f"color={snap.color} signal={snap.signal}"
+                )
+            else:
                 print(
-                    f"[{name}] {snap.as_of} "
-                    f"close={snap.close:.2f} ema50={snap.ema50:.2f} ema200={snap.ema200:.2f} "
+                    f"[{name}] as_of={snap.as_of} close(15m)={snap.close:.2f} "
+                    f"ema50={snap.ema50:.2f} ema200={snap.ema200:.2f} "
                     f"color={snap.color} signal={snap.signal}"
                 )
 
-                info_text   = snap.contract_id or snap.message or ""
-                ema50_text  = f"EMA 50: {fmt_num(snap.ema50, 2)}"
-                ema200_text = f"EMA 200: {fmt_num(snap.ema200, 2)}"
-                price_text  = f"Precio: {fmt_int(snap.close)}"
+            info_text   = snap.contract_id or snap.message or ""
+            ema50_text  = f"EMA 50: {fmt_num(snap.ema50, 2)}"
+            ema200_text = f"EMA 200: {fmt_num(snap.ema200, 2)}"
+            price_text  = f"Precio: {fmt_price(display_px)}"
 
-                out[name] = (snap.color, info_text, ema50_text, ema200_text, price_text)
+            out[name] = (snap.color, info_text, ema50_text, ema200_text, price_text)
 
             self.updated.emit(out)
 
@@ -90,11 +113,12 @@ class MarketWorker(QtCore.QObject):
             print(f"[MarketWorker][ERR] {e}")
 
 
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("TraderDesk — Semáforos")
-        self.resize(760, 360)
+        self.resize(780, 380)
 
         # ---------- UI ----------
         central = QtWidgets.QWidget(self)
@@ -148,7 +172,6 @@ class MainWindow(QtWidgets.QMainWindow):
         info_row.addWidget(self.lbl_es_info, 1)
         v.addLayout(info_row)
 
-        # Filas: EMA50, EMA200, Precio
         # EMA50 (amarillo)
         row_ema50 = QtWidgets.QHBoxLayout()
         self.lbl_mnq_e50 = QtWidgets.QLabel("EMA 50: —")
@@ -177,7 +200,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_es_px  = QtWidgets.QLabel("Precio: —")
         for lbl in (self.lbl_mnq_px, self.lbl_es_px):
             lbl.setAlignment(QtCore.Qt.AlignCenter)
-            lbl.setStyleSheet("color: #ffffff; font-weight: 600;")
+            self.lbl_mnq_px.setStyleSheet("color: #ffffff; font-weight: 600;")
+            self.lbl_es_px.setStyleSheet("color: #ffffff; font-weight: 600;")
         row_price.addWidget(self.lbl_mnq_px, 1)
         row_price.addWidget(self.lbl_es_px, 1)
         v.addLayout(row_price)
@@ -216,7 +240,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     continue
                 rows.append([
                     snap.as_of, name, snap.contract_id,
-                    f"{fmt_num(snap.close, 2)}", f"{fmt_num(snap.ema50, 2)}", f"{fmt_num(snap.ema200, 2)}", str(snap.bars)
+                    fmt_num(snap.close, 2), fmt_num(snap.ema50, 2), fmt_num(snap.ema200, 2), str(snap.bars)
                 ])
 
             if rows:

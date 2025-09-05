@@ -1,10 +1,11 @@
 # app/services/market_monitor.py
 from __future__ import annotations
+from ..indicators.ema import ema as ema_ind
 
 import os
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -21,14 +22,21 @@ WARMUP_BARS: int = int(os.getenv("WARMUP_BARS", "1000"))      # semilla robusta
 DEFAULT_LOOKBACK_DAYS: int = int(os.getenv("BARS_LOOKBACK_DAYS", "14"))
 FORCE_LIVE: bool = os.getenv("FORCE_LIVE", "").lower() in ("1", "true", "yes")
 
-# Sesión
-CHART_SESSION: str = os.getenv("CHART_SESSION", "ETH").upper()   # ETH o RTH
+# Sesión (ETH o RTH)
+CHART_SESSION: str = os.getenv("CHART_SESSION", "ETH").upper()
 RTH_START: str = os.getenv("RTH_START", "09:30")
-RTH_END: str   = os.getenv("RTH_END", "16:00")
+RTH_END: str   = os.getenv("RTH_END", "16:15")  # CME equity index suele cerrar 16:15
 NY = ZoneInfo("America/New_York")
 
 # Vela parcial para la semilla (histórico)
 INCLUDE_PARTIAL_SEED: bool = os.getenv("INCLUDE_PARTIAL_BARS", "false").lower() in ("1", "true", "yes")
+
+# Recalcular en cada cierre para “pixel match”
+EXACT_MATCH_ON_CLOSE: bool = os.getenv("EXACT_MATCH_ON_CLOSE", "true").lower() in ("1", "true", "yes")
+
+# Suavizado de EMA200 para que coincida con plataforma (p.ej. SMA(9) de la EMA200)
+EMA200_SMOOTH_TYPE: str = os.getenv("EMA200_SMOOTH_TYPE", "").lower()   # "sma" o vacío
+EMA200_SMOOTH_LENGTH: int = int(os.getenv("EMA200_SMOOTH_LENGTH", "9"))
 
 # Contract IDs por ENV
 ENV_CONTRACT_MNQ = (
@@ -43,7 +51,7 @@ SYNONYMS: Dict[str, List[str]] = {
 }
 
 # ==============================
-# Snap de estado para la GUI
+# Snapshot para la GUI
 # ==============================
 @dataclass
 class Snapshot:
@@ -51,12 +59,12 @@ class Snapshot:
     contract_id: str
     as_of: str         # ISO UTC (última vela cerrada conocida)
     close: float
-    ema50: float
-    ema200: float
-    color: str         # "green" | "yellow" | "red" | "gray"
-    signal: Optional[str]  # "LONG" | "SHORT" | None
-    bars: int          # cantidad de barras acumuladas en el estado
-    message: str = ""  # texto auxiliar (p.ej. "ok")
+    ema50: float               # valor a mostrar (base)
+    ema200: float              # valor a mostrar (base o suavizado)
+    color: str                 # "green" | "yellow" | "red" | "gray"
+    signal: Optional[str]      # "LONG" | "SHORT" | None
+    bars: int                  # cantidad de barras acumuladas en el estado
+    message: str = ""          # texto auxiliar (p.ej. "ok")
 
     @property
     def label(self) -> str:
@@ -95,9 +103,9 @@ def _bars_to_df(bars: List[Dict]) -> pd.DataFrame:
     return df.sort_values("datetime").reset_index(drop=True)
 
 
-# EMA util: intentamos usar tu indicador unificado si existe
+# EMA util: intentar usar tu indicador unificado si existe (respeta EMA_MODE)
 try:
-    from app.indicators.ema import ema as ema_ind  # respeta EMA_MODE del .env
+    from ..indicators.ema import ema as ema_ind  # type: ignore
 except Exception:
     def ema_ind(series: pd.Series, n: int, mode: str | None = None) -> pd.Series:
         # fallback a pandas (como tenías)
@@ -135,14 +143,16 @@ def _signal_from_prev_curr(prev_close: float, prev_e50: float, prev_e200: float,
 
 
 # ==============================
-# Monitor de mercado (INCREMENTAL)
+# Monitor de mercado (INCREMENTAL + ajuste en cierre + suavizado EMA200 opcional)
 # ==============================
 class MarketMonitor:
     """
-    Modo incremental:
-      - Seed con histórico (>=205 velas) -> fija EMA50/EMA200 y prev/curr.
-      - Luego consulta SOLO la última vela cerrada; si hay nueva, avanza EMA con α=2/(n+1).
-      - Mantiene prev/curr para color y señal sin recalcular todo el DF.
+    - Seed con histórico (>=205 velas) -> fija EMA50/EMA200 y prev/curr.
+    - Luego consulta SOLO la última vela cerrada; si hay nueva, avanza EMA con α=2/(n+1).
+    - En el cierre de cada vela (si EXACT_MATCH_ON_CLOSE=True) recalcula el tail
+      de histórico reciente para “pixel match” con la plataforma.
+    - Si EMA200_SMOOTH_TYPE="sma" y EMA200_SMOOTH_LENGTH>1, el valor mostrado de EMA200
+      es SMA(k) sobre la EMA200 base. Señales/colores usan las EMAs base.
     """
 
     def __init__(self, symbol_or_contract: str) -> None:
@@ -158,19 +168,23 @@ class MarketMonitor:
         self.state = {
             "seeded": False,
             "bars": 0,                 # barras en el dataset que respalda las EMAs
-            # prev bar:
+            # prev bar (base):
             "prev_ts": None,
             "prev_close": None,
             "prev_e50": None,
-            "prev_e200": None,
-            # curr bar (última cerrada conocida):
+            "prev_e200_base": None,    # base
+            "prev_e200": None,         # mostrado (suavizado o base)
+            # curr bar (última cerrada conocida, base):
             "curr_ts": None,
             "curr_close": None,
             "curr_e50": None,
-            "curr_e200": None,
+            "curr_e200_base": None,    # base
+            "curr_e200": None,         # mostrado (suavizado o base)
+            # buffer para suavizado EMA200 (valores base recientes)
+            "ema200_buf": [],          # list[float], máx EMA200_SMOOTH_LENGTH
         }
 
-        # Coeficientes de EMA
+        # Coeficientes de EMA base
         self.alpha50  = 2.0 / (50.0 + 1.0)
         self.alpha200 = 2.0 / (200.0 + 1.0)
 
@@ -233,25 +247,96 @@ class MarketMonitor:
         if n < REQUIRED_BARS:
             return False, f"Datos insuficientes {n}/{REQUIRED_BARS} velas {BAR_MINUTES}m"
 
-        # Calcular EMAs (usar tu util unificado si existe)
-        df["ema50"]  = ema_ind(df["close"], 50)
-        df["ema200"] = ema_ind(df["close"], 200)
+        # Calcular EMAs base
+        df["ema50"]        = ema_ind(df["close"], 50)
+        df["ema200_base"]  = ema_ind(df["close"], 200)
+
+        # EMA200 mostrada (suavizada opcionalmente)
+        if EMA200_SMOOTH_TYPE == "sma" and EMA200_SMOOTH_LENGTH > 1:
+            df["ema200"] = df["ema200_base"].rolling(EMA200_SMOOTH_LENGTH).mean()
+        else:
+            df["ema200"] = df["ema200_base"]
+
         if pd.isna(df["ema200"].iloc[-1]):
             return False, "EMA200 aún NaN tras semilla (aumentar lookback)"
 
-        # fijar prev/curr
+        # fijar prev/curr y buffer de suavizado
         prev, curr = df.iloc[-2], df.iloc[-1]
+        buf_len = max(1, EMA200_SMOOTH_LENGTH if (EMA200_SMOOTH_TYPE == "sma") else 1)
+        ema200_buf = df["ema200_base"].tail(buf_len).tolist()
+
         self.state.update({
             "seeded": True,
             "bars": n,
             "prev_ts": prev["datetime"].to_pydatetime(),
             "prev_close": float(prev["close"]),
             "prev_e50": float(prev["ema50"]),
+            "prev_e200_base": float(prev["ema200_base"]),
             "prev_e200": float(prev["ema200"]),
             "curr_ts": curr["datetime"].to_pydatetime(),
             "curr_close": float(curr["close"]),
             "curr_e50": float(curr["ema50"]),
+            "curr_e200_base": float(curr["ema200_base"]),
             "curr_e200": float(curr["ema200"]),
+            "ema200_buf": ema200_buf,
+        })
+        return True, "ok"
+
+    # -------- Recalcular tail en cierre (match exacto) ----------
+    def _recalc_tail(self, contract_id: str, tail_bars: int = 1200) -> Tuple[bool, str]:
+        """
+        Recalcula EMA50/EMA200 desde ~tail_bars velas cerradas recientes.
+        Se usa en el cierre de cada vela para “pixel match” con la plataforma.
+        """
+        live_flag = True if FORCE_LIVE else False
+        bars = self.px.retrieve_bars(
+            contract_id=contract_id,
+            live=live_flag,
+            unit=2,
+            unit_number=BAR_MINUTES,
+            include_partial=False,       # solo cerradas
+            limit=tail_bars,
+            lookback_days=max(DEFAULT_LOOKBACK_DAYS, 30),
+        )
+        df = _bars_to_df(bars)
+        if df.empty:
+            return False, "Sin barras para recalcular"
+
+        if CHART_SESSION == "RTH":
+            local = df["datetime"].dt.tz_convert(NY)
+            hm = local.dt.strftime("%H:%M")
+            mask = (hm >= RTH_START) & (hm <= RTH_END)
+            df = df[mask].reset_index(drop=True)
+
+        n = len(df)
+        if n < REQUIRED_BARS:
+            return False, f"Datos insuficientes {n}/{REQUIRED_BARS} tras recalcular"
+
+        df["ema50"]        = ema_ind(df["close"], 50)
+        df["ema200_base"]  = ema_ind(df["close"], 200)
+        if EMA200_SMOOTH_TYPE == "sma" and EMA200_SMOOTH_LENGTH > 1:
+            df["ema200"] = df["ema200_base"].rolling(EMA200_SMOOTH_LENGTH).mean()
+        else:
+            df["ema200"] = df["ema200_base"]
+
+        prev, curr = df.iloc[-2], df.iloc[-1]
+        buf_len = max(1, EMA200_SMOOTH_LENGTH if (EMA200_SMOOTH_TYPE == "sma") else 1)
+        ema200_buf = df["ema200_base"].tail(buf_len).tolist()
+
+        self.state.update({
+            "seeded": True,
+            "bars": n,
+            "prev_ts":   prev["datetime"].to_pydatetime(),
+            "prev_close": float(prev["close"]),
+            "prev_e50":   float(prev["ema50"]),
+            "prev_e200_base":  float(prev["ema200_base"]),
+            "prev_e200":       float(prev["ema200"]),
+            "curr_ts":    curr["datetime"].to_pydatetime(),
+            "curr_close": float(curr["close"]),
+            "curr_e50":   float(curr["ema50"]),
+            "curr_e200_base":  float(curr["ema200_base"]),
+            "curr_e200":       float(curr["ema200"]),
+            "ema200_buf": ema200_buf,
         })
         return True, "ok"
 
@@ -272,7 +357,6 @@ class MarketMonitor:
             return None
         last = df.iloc[-1]
         ts = pd.to_datetime(last["datetime"], utc=True)
-        # si RTH, ignorar barras fuera de sesión
         if not _in_rth(ts):
             return None
         return ts, float(last["close"])
@@ -280,29 +364,41 @@ class MarketMonitor:
     # -------- Avanzar EMA incremental ----------
     def _advance_incremental(self, ts: pd.Timestamp, close: float) -> None:
         st = self.state
-        # Si bar nueva, correr prev -> curr y actualizar curr con fórmula incremental
         if st["curr_ts"] is None or ts > st["curr_ts"]:
-            # mover curr a prev
-            st["prev_ts"]    = st["curr_ts"]
-            st["prev_close"] = st["curr_close"]
-            st["prev_e50"]   = st["curr_e50"]
-            st["prev_e200"]  = st["curr_e200"]
+            # mover curr -> prev (valores BASE y mostrados)
+            st["prev_ts"]         = st["curr_ts"]
+            st["prev_close"]      = st["curr_close"]
+            st["prev_e50"]        = st["curr_e50"]
+            st["prev_e200_base"]  = st["curr_e200_base"]
+            st["prev_e200"]       = st["curr_e200"]
 
-            # nueva EMA desde curr previa
+            # calcular nueva EMA base
             prev_e50  = st["prev_e50"]
-            prev_e200 = st["prev_e200"]
-            if prev_e50 is None or prev_e200 is None:
-                # si por alguna razón no hay prev, no avanzamos
+            prev_e200_base = st["prev_e200_base"]
+            if prev_e50 is None or prev_e200_base is None:
                 return
 
-            new_e50  = prev_e50  + self.alpha50  * (close - prev_e50)
-            new_e200 = prev_e200 + self.alpha200 * (close - prev_e200)
+            new_e50_base  = prev_e50  + self.alpha50  * (close - prev_e50)
+            new_e200_base = prev_e200_base + self.alpha200 * (close - prev_e200_base)
 
-            st["curr_ts"]    = ts
-            st["curr_close"] = close
-            st["curr_e50"]   = float(new_e50)
-            st["curr_e200"]  = float(new_e200)
-            st["bars"]       = int(st.get("bars", 0)) + 1
+            # suavizado opcional para mostrar EMA200
+            if EMA200_SMOOTH_TYPE == "sma" and EMA200_SMOOTH_LENGTH > 1:
+                buf = st.get("ema200_buf", [])
+                buf.append(float(new_e200_base))
+                if len(buf) > EMA200_SMOOTH_LENGTH:
+                    buf.pop(0)
+                st["ema200_buf"] = buf
+                new_e200_shown = sum(buf) / len(buf)
+            else:
+                new_e200_shown = float(new_e200_base)
+
+            # set curr
+            st["curr_ts"]        = ts
+            st["curr_close"]     = close
+            st["curr_e50"]       = float(new_e50_base)
+            st["curr_e200_base"] = float(new_e200_base)
+            st["curr_e200"]      = float(new_e200_shown)
+            st["bars"]           = int(st.get("bars", 0)) + 1
 
     # -------- API pública ----------
     def get_snapshot(self) -> Tuple[Optional[Snapshot], str]:
@@ -320,39 +416,43 @@ class MarketMonitor:
             if not ok:
                 return None, msg
 
-        # Buscar última vela cerrada (puede no haber si estamos fuera de sesión RTH y pediste RTH)
+        # Buscar última vela cerrada
         last = self._get_last_closed_bar(self.contract_id)
         if last is not None:
             ts, close = last
-            # si hay gap grande, re-seed (pérdida de conectividad, finde, etc.)
             st = self.state
             if st["curr_ts"] is not None:
                 gap_s = (ts - st["curr_ts"]).total_seconds()
-                if gap_s > 20 * 60:  # >20 minutos
+                if gap_s > 20 * 60:  # gap grande: re-seed
                     ok, msg = self._seed_from_history(self.contract_id)
                     if not ok:
                         return None, msg
                 elif ts > st["curr_ts"]:
+                    # Avance rápido
                     self._advance_incremental(ts, close)
+                    # En el cierre, recalcular tail para match exacto (opcional)
+                    if EXACT_MATCH_ON_CLOSE:
+                        ok2, msg2 = self._recalc_tail(self.contract_id, tail_bars=1200)
+                        if not ok2:
+                            print("[MarketMonitor][WARN] Recalc tail falló:", msg2)
             else:
-                # curr vacío: re-seed por seguridad
                 ok, msg = self._seed_from_history(self.contract_id)
                 if not ok:
                     return None, msg
 
         st = self.state
-        if st["curr_ts"] is None or st["curr_e200"] is None:
+        if st["curr_ts"] is None or st["curr_e50"] is None or st["curr_e200"] is None:
             return None, "Aún sin snapshot actual"
 
-        # Color & señal desde prev/curr
-        if None in (st["prev_close"], st["prev_e50"], st["prev_e200"]):
-            color = "gray"
-            signal = None
-        else:
-            color  = _color_from_zone(st["prev_close"], st["prev_e50"], st["prev_e200"],
-                                      st["curr_close"], st["curr_e50"], st["curr_e200"])
-            signal = _signal_from_prev_curr(st["prev_close"], st["prev_e50"], st["prev_e200"],
-                                            st["curr_close"], st["curr_e50"], st["curr_e200"])
+        # Color & señal SIEMPRE con EMA base (no suavizada)
+        color  = "gray"
+        signal = None
+        if None not in (st["prev_close"], st["prev_e50"], st["prev_e200_base"],
+                        st["curr_close"], st["curr_e50"], st["curr_e200_base"]):
+            color  = _color_from_zone(st["prev_close"], st["prev_e50"], st["prev_e200_base"],
+                                      st["curr_close"], st["curr_e50"], st["curr_e200_base"])
+            signal = _signal_from_prev_curr(st["prev_close"], st["prev_e50"], st["prev_e200_base"],
+                                            st["curr_close"], st["curr_e50"], st["curr_e200_base"])
 
         snap = Snapshot(
             symbol=self.sym_raw,
@@ -360,7 +460,7 @@ class MarketMonitor:
             as_of=st["curr_ts"].replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z"),
             close=float(st["curr_close"]),
             ema50=float(st["curr_e50"]),
-            ema200=float(st["curr_e200"]),
+            ema200=float(st["curr_e200"]),   # mostrado (suavizado si aplica)
             color=color if color in ("green", "yellow", "red") else "gray",
             signal=signal,
             bars=int(st["bars"]),
