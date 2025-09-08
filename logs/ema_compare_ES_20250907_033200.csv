@@ -1,0 +1,5 @@
+symbol,contract_id,timestamp_utc,close,method,ema50,ema200_base,ema200_sma9
+ES,CON.F.US.EP.U25,2025-09-05T20:45:00Z,6488.75,projectx_polars,6495.11,6489.54,6489.60
+ES,CON.F.US.EP.U25,2025-09-05T20:45:00Z,6488.75,pandas_adjust_true,6495.11,6489.54,6489.60
+ES,CON.F.US.EP.U25,2025-09-05T20:45:00Z,6488.75,ta_adjust_false,6495.11,6489.54,6489.60
+ES,CON.F.US.EP.U25,2025-09-05T20:45:00Z,6488.75,ta_seed_sma_recursive,6495.11,6489.54,6489.60
